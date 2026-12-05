@@ -212,7 +212,7 @@
     <div class="mark" aria-hidden="true">✦</div>
     <div class="brand-text">
       <strong>Pocket Chat</strong>
-      <span>MNN-Pocket 0.3B · on-device</span>
+      <span>VisionPsy2-490M · vision · on-device</span>
     </div>
   </div>
   <span class="pill loading" id="statusPill" role="status"><span class="dot"></span><span id="statusText">Checking saved model…</span></span>
@@ -244,12 +244,12 @@
 <div class="composer-wrap">
   <div class="composer">
     <form id="chatForm">
-      <button id="photoBtn" type="button" class="composer-btn" title="Attach a photo — Mirage describes it, then the chat model answers about it" aria-label="Attach a photo">📷</button>
+      <button id="photoBtn" type="button" class="composer-btn" title="Attach a photo — VisionPsy2 sees it and answers about it" aria-label="Attach a photo">📷</button>
       <input id="photoInput" type="file" accept="image/*" hidden>
       <textarea id="input" rows="1" placeholder="Ask anything…" autocomplete="off" disabled aria-label="Message"></textarea>
       <button id="sendBtn" type="submit" disabled aria-label="Send">↑</button>
     </form>
-    <p class="caption">MNN-Pocket 0.3B · Mirage vision · CPU/WASM only · Voice: Phonon 31M</p>
+    <p class="caption">VisionPsy2-490M · vision · CPU/WASM only · Voice: Phonon 31M</p>
   </div>
 </div>
 <div id="toast" role="status"></div>
@@ -279,8 +279,10 @@ const CONFIG_PATHS = {
   default: 'https://cdn.jsdelivr.net/npm/@wllama/wllama@3.8.1/src/wasm/wllama.wasm',
 };
 
-const MODEL_URL = 'https://huggingface.co/taobao-mnn/MNN-Pocket-0.3B-GGUF/resolve/main/MNN-Pocket-0.3B-Instruct-Q4_1.gguf';
+const MODEL_URL = 'https://huggingface.co/qvac/VisionPsy2-490M-GGUF/resolve/main/VisionPsy2-490M-q4_k_m-imat.gguf';
+const MMPROJ_URL = 'https://huggingface.co/qvac/VisionPsy2-490M-GGUF/resolve/main/mmproj-VisionPsy2-490M-q8.gguf';
 const MODEL_FILE = MODEL_URL.split('/').pop();
+const MMPROJ_FILE = MMPROJ_URL.split('/').pop();
 const statusPill = document.getElementById('statusPill');
 const statusText = document.getElementById('statusText');
 const progressWrap = document.getElementById('progressWrap');
@@ -587,6 +589,7 @@ document.getElementById('newChatBtn').addEventListener('click', () => {
   if (generating) { showToast('Wait for the reply to finish, or stop it first.'); return; }
   stopSpeaking();
   stopRequested = false;
+  currentPhotoData = null;
   chatCol.querySelectorAll('.row').forEach((r) => r.remove());
   history.length = 0;
   history.push({ role: 'system', content: 'You are a helpful assistant. Keep answers concise.' });
@@ -617,7 +620,7 @@ inputEl.addEventListener('keydown', (e) => {
 });
 
 // Load-attempt diagnostics: wllama's progress callback is the only window
-// into the ~0.19 GB download, so remember the last numbers it reported.
+// into the ~360 MB download, so remember the last numbers it reported.
 let lastLoaded = 0;
 let lastTotal = 0;
 let loadStage = 'starting';
@@ -646,13 +649,15 @@ async function clearModelCache() {
     await root.removeEntry('cache', { recursive: true });
     return 'Model cache cleared (whole wllama cache folder removed).';
   } catch (e) {
-    // Fallback: delete just this model's two entries.
+    // Fallback: delete just this model's entries (model + vision encoder).
     try {
-      const fileKey = (await sha1Hex(MODEL_URL)) + '_' + MODEL_FILE;
       const dir = await root.getDirectoryHandle('cache');
       const removed = [];
-      for (const k of [fileKey, '__metadata__' + fileKey]) {
-        try { await dir.removeEntry(k); removed.push(k); } catch (_) { /* not present */ }
+      for (const [url, file] of [[MODEL_URL, MODEL_FILE], [MMPROJ_URL, MMPROJ_FILE]]) {
+        const fileKey = (await sha1Hex(url)) + '_' + file;
+        for (const k of [fileKey, '__metadata__' + fileKey]) {
+          try { await dir.removeEntry(k); removed.push(k); } catch (_) { /* not present */ }
+        }
       }
       return removed.length
         ? 'Cleared cached model file(s).'
@@ -676,25 +681,29 @@ async function loadModel(opts = {}) {
   progressBar.style.width = '0%';
   try {
     wllama = new Wllama(CONFIG_PATHS);
-    await wllama.loadModelFromUrl(MODEL_URL, {
-      n_threads: Math.max(1, navigator.hardwareConcurrency || 4),
-      n_gpu_layers: 0, // WebGPU explicitly off — CPU/WASM only
-      useCache: true,
-      progressCallback: ({ loaded, total }) => {
-        lastLoaded = loaded || 0;
-        lastTotal = total || 0;
-        if (total) {
-          const pct = Math.round((loaded / total) * 100);
-          loadStage = pct >= 100
-            ? 'initializing (download done, loading into memory)'
-            : 'downloading';
-          progressBar.style.width = pct + '%';
-          setStatus(`Downloading ${pct}% · ${fmtMB(loaded)} / ${fmtMB(total)}`, 'loading');
-        }
-      },
-    });
+    await wllama.loadModelFromUrl(
+      { url: MODEL_URL, mmprojUrl: MMPROJ_URL },
+      {
+        n_ctx: 8192, // photo turns + follow-ups need room (the old 1024-token context errored on multi-photo chats)
+        n_threads: Math.max(1, navigator.hardwareConcurrency || 4),
+        n_gpu_layers: 0, // WebGPU explicitly off — CPU/WASM only
+        useCache: true,
+        progressCallback: ({ loaded, total }) => {
+          lastLoaded = loaded || 0;
+          lastTotal = total || 0;
+          if (total) {
+            const pct = Math.round((loaded / total) * 100);
+            loadStage = pct >= 100
+              ? 'initializing (download done, loading into memory)'
+              : 'downloading';
+            progressBar.style.width = pct + '%';
+            setStatus(`Downloading ${pct}% · ${fmtMB(loaded)} / ${fmtMB(total)}`, 'loading');
+          }
+        },
+      }
+    );
     progressWrap.style.display = 'none';
-    setStatus('Ready · works offline', 'ready');
+    setStatus('Ready · VisionPsy2-490M · works offline', 'ready');
     inputEl.disabled = false;
     sendBtn.disabled = false;
     inputEl.focus();
@@ -712,7 +721,7 @@ async function loadModel(opts = {}) {
       : (lastLoaded ? `Downloaded: ${fmtMB(lastLoaded)} (total size unknown)` : 'Downloaded: nothing arrived');
     let hint;
     if (lastLoaded > 0 && lastTotal && lastLoaded < lastTotal) {
-      hint = 'What this means: the download stopped part-way — the connection dropped before the 0.19 GB file finished. The model file itself is fine; this is the mobile network. Tap “Retry download” — it starts again from the beginning, so Wi-Fi or a stronger signal helps.';
+      hint = 'What this means: the download stopped part-way — the connection dropped before the ~360 MB download finished. The model file itself is fine; this is the mobile network. Tap “Retry download” — it starts again from the beginning, so Wi-Fi or a stronger signal helps.';
     } else if (lastLoaded >= lastTotal && lastTotal > 0) {
       hint = 'What this means: the download finished, but the model would not start in memory — the saved copy may be damaged. Tap “Clear cached model & retry”: it wipes the saved copy and downloads fresh.';
     } else {
@@ -751,9 +760,9 @@ clearBtn.addEventListener('click', async () => {
 });
 
 // Fully automatic on startup: if the model is cached, load it; if not,
-// download it right away — no tap anywhere. The ~0.19 GB download starts
-// on its own the first time the app opens. Both OPFS entries = a completed
-// download; a partial download leaves the file without its metadata entry,
+// download it right away — no tap anywhere. The ~360 MB download (model + vision encoder) starts
+// on its own the first time the app opens. Both files’ OPFS entries = a completed
+// download; a partial download leaves a file without its metadata entry,
 // so it re-downloads automatically too. If a download fails, the Retry
 // buttons appear.
 async function isModelCached() {
@@ -761,9 +770,11 @@ async function isModelCached() {
   try {
     const root = await navigator.storage.getDirectory();
     const dir = await root.getDirectoryHandle('cache');
-    const fileKey = (await sha1Hex(MODEL_URL)) + '_' + MODEL_FILE;
-    await dir.getFileHandle(fileKey);
-    await dir.getFileHandle('__metadata__' + fileKey);
+    for (const [url, file] of [[MODEL_URL, MODEL_FILE], [MMPROJ_URL, MMPROJ_FILE]]) {
+      const fileKey = (await sha1Hex(url)) + '_' + file;
+      await dir.getFileHandle(fileKey);
+      await dir.getFileHandle('__metadata__' + fileKey);
+    }
     return true;
   } catch (e) {
     return false;
@@ -774,105 +785,18 @@ isModelCached().then((cached) => {
   loadModel({ auto: cached });
 }).catch(() => { loadModel(); });
 
-/* ---- Vision: Mirage 51M (Cactus engine, WASM) ---- */
-// Mirage is NOT a GGUF model, so it cannot run in wllama. It runs on the
-// Cactus engine (vendor/cactus/cactus.js + cactus.wasm, Apache 2.0 — see
-// vendor/cactus/LICENSE-CACTUS.txt), which is a single-threaded WASM
-// build: no SharedArrayBuffer, no Atomics, no pthreads, so it needs no
-// COOP/COEP headers and works on plain GitHub Pages. The engine is loaded
-// lazily on the first photo attach; mirage.cact (~22 MB) is fetched from
-// this same origin and the service worker caches it, so vision works
-// offline after the first use. describe() takes raw RGB pixels and
-// returns a JSON record (scene, objects, OCR text, relations). That record
-// is compacted to plain text and added to the chat history as a system
-// message, so the MNN text model can answer questions about the photo
-// without ever seeing pixels.
-const MIRAGE_MODEL_URL = 'vendor/cactus/mirage.cact';
-let cactusModule = null, cactusLoading = null, mirageReady = false, describing = false;
+/* ---- Vision: native — VisionPsy2 sees the pixels directly ---- */
+// The 490M model is a vision-language model, so photos go straight to
+// wllama as image input — no separate vision engine, no describe step.
+// The photo is downscaled to ≤1024 px JPEG (same cap as before, with the
+// iPhone HEIC fallback) and kept session-only as an ArrayBuffer; it is
+// re-attached to the latest user message on every generation while its
+// turn is still inside the context window, so follow-up questions still
+// see it. Nothing about a photo is saved to localStorage.
+let currentPhotoData = null; // ArrayBuffer of the most recent photo, session-only
+let attaching = false;
 
-function loadCactusScript() {
-  return new Promise((resolve, reject) => {
-    if (window.createCactus) return resolve();
-    // Classic script tag (not a module): cactus.js is UMD and declares
-    // `var createCactus` at top level, which lands on window. It also
-    // resolves cactus.wasm relative to its own URL (vendor/cactus/).
-    const s = document.createElement('script');
-    s.src = 'vendor/cactus/cactus.js';
-    s.onload = resolve;
-    s.onerror = () => reject(new Error('could not load vendor/cactus/cactus.js'));
-    document.head.appendChild(s);
-  });
-}
-
-function cactusError() {
-  try {
-    const p = cactusModule && cactusModule._cactus_last_error && cactusModule._cactus_last_error();
-    return p ? readUtf8(p) : '';
-  } catch (e) { return ''; }
-}
-
-// Plain-JS UTF-8 helpers: cactus.js does not export Emscripten's
-// lengthBytesUTF8/stringToUTF8/UTF8ToString runtime methods, so work
-// directly against HEAPU8 with TextEncoder/TextDecoder instead.
-const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder();
-function readUtf8(ptr) {
-  if (!ptr) return '';
-  const heap = cactusModule.HEAPU8;
-  let end = ptr;
-  while (heap[end] !== 0) end++;
-  return utf8Decoder.decode(heap.subarray(ptr, end));
-}
-
-function mallocBytes(bytes) {
-  const ptr = cactusModule._malloc(bytes.length);
-  if (!ptr) throw new Error('out of memory in the vision engine');
-  cactusModule.HEAPU8.set(bytes, ptr);
-  return ptr;
-}
-function mallocString(str) {
-  const bytes = utf8Encoder.encode(str);
-  const ptr = cactusModule._malloc(bytes.length + 1);
-  if (!ptr) throw new Error('out of memory in the vision engine');
-  cactusModule.HEAPU8.set(bytes, ptr);
-  cactusModule.HEAPU8[ptr + bytes.length] = 0;
-  return ptr;
-}
-
-async function loadMirage() {
-  if (mirageReady) return true;
-  if (cactusLoading) return cactusLoading;
-  cactusLoading = (async () => {
-    showToast('Loading vision model (Mirage, ~22 MB, one-time)…');
-    await loadCactusScript();
-    cactusModule = await window.createCactus();
-    const res = await fetch(MIRAGE_MODEL_URL);
-    if (!res.ok) throw new Error('could not fetch ' + MIRAGE_MODEL_URL + ' (HTTP ' + res.status + ')');
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    const ptr = mallocBytes(bytes);
-    try {
-      const rc = cactusModule._cactus_load(ptr, BigInt(bytes.length)); // size is unsigned long long (i64) in cactus.h — Emscripten needs a BigInt
-      if (rc < 0) throw new Error('cactus_load failed: ' + cactusError());
-      if ((cactusModule._cactus_models() & 4) === 0) throw new Error('Mirage did not register as a vision model');
-    } finally {
-      cactusModule._free(ptr);
-    }
-    mirageReady = true;
-    return true;
-  })().catch((e) => {
-    cactusLoading = null;
-    console.error('Mirage load failed', e);
-    throw e;
-  });
-  return cactusLoading;
-}
-
-// Decode an image file to RGB bytes (longest side capped at 1024 px —
-// the encoder works on 256 image cells, so more pixels add nothing).
-// imageOrientation 'from-image' honours phone EXIF rotation.
-// FIX: iPhone photos are often HEIC, which createImageBitmap rejects in
-// some browsers — fall back to an <img> decode via object URL.
-async function imageToRGB(file) {
+async function downscaleToJpeg(file) {
   let bitmap = null;
   try {
     bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
@@ -885,124 +809,25 @@ async function imageToRGB(file) {
         im.onerror = () => reject(new Error('could not decode this image — try a JPG or PNG'));
         im.src = url;
       });
+      const scale = Math.min(1, 1024 / Math.max(img.naturalWidth, img.naturalHeight));
       const canvas = document.createElement('canvas');
-      canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
-      canvas.getContext('2d').drawImage(img, 0, 0);
-      const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
-      const rgb = new Uint8Array(canvas.width * canvas.height * 3);
-      for (let i = 0, j = 0; i < data.length; i += 4, j += 3) {
-        rgb[j] = data[i]; rgb[j + 1] = data[i + 1]; rgb[j + 2] = data[i + 2];
-      }
-      return { rgb, width: canvas.width, height: canvas.height };
+      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      return await new Promise((resolve, reject) =>
+        canvas.toBlob((b) => b ? resolve(b) : reject(new Error('encode failed')), 'image/jpeg', 0.85));
     } finally {
       URL.revokeObjectURL(url);
     }
   }
   const scale = Math.min(1, 1024 / Math.max(bitmap.width, bitmap.height));
-  const w = Math.max(1, Math.round(bitmap.width * scale));
-  const h = Math.max(1, Math.round(bitmap.height * scale));
   const canvas = document.createElement('canvas');
-  canvas.width = w; canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(bitmap, 0, 0, w, h);
-  const data = ctx.getImageData(0, 0, w, h).data;
-  const rgb = new Uint8Array(w * h * 3);
-  for (let i = 0, j = 0; i < data.length; i += 4, j += 3) {
-    rgb[j] = data[i]; rgb[j + 1] = data[i + 1]; rgb[j + 2] = data[i + 2];
-  }
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
   bitmap.close();
-  return { rgb, width: w, height: h };
-}
-
-// Compact the Mirage JSON to short plain text: masks and the reasoning
-// trace are dropped (the trace showed no VQA benefit in Cactus's own
-// test), objects capped at 15, text lines at 10, relations at 10.
-function compactMirageRecord(rec) {
-  const lines = [];
-  // Real schema (verified by running describe() locally, Nov 14):
-  // scene is an OBJECT {background, style, ...}, NOT a string.
-  const sc = rec.scene;
-  if (sc && typeof sc === 'object') {
-    const bits = Object.values(sc).filter((v) => typeof v === 'string' && v.trim());
-    if (bits.length) lines.push('Scene: ' + bits.join(', '));
-  } else if (typeof sc === 'string' && sc.trim()) lines.push('Scene: ' + sc.trim());
-  const allObjs = Array.isArray(rec.objects) ? rec.objects : [];
-  const byId = {};
-  allObjs.forEach((o) => { if (o && o.id != null) byId[o.id] = o; });
-  const objs = allObjs.slice(0, 15);
-  if (objs.length) {
-    lines.push('Objects: ' + objs.map((o) => {
-      const name = o.name || o.label || 'thing';
-      // description is an OBJECT {color, shape, content, direction, ...}
-      const d = (o.description && typeof o.description === 'object') ? o.description : {};
-      const attrs = [d.color, d.material, d.shape, d.direction, d.content]
-        .filter((v) => typeof v === 'string' && v.trim()).join(', ');
-      const b = o.bbox || o.box;
-      const box = Array.isArray(b) ? ' [' + b.map((v) => Math.round(v)).join(',') + ']' : '';
-      const pos = (typeof o.position === 'string' && o.position) ? ' at ' + o.position : '';
-      return name + (attrs ? ' (' + attrs + ')' : '') + box + pos;
-    }).join('; '));
-  }
-  const texts = [];
-  const pushText = (t) => {
-    if (typeof t === 'string' && t.trim()) texts.push(t.trim());
-    // OCR entries use `string`, not `text`
-    else if (t && typeof t.string === 'string' && t.string.trim()) texts.push(t.string.trim());
-    else if (t && typeof t.text === 'string' && t.text.trim()) texts.push(t.text.trim());
-  };
-  if (Array.isArray(rec.text)) rec.text.forEach(pushText);
-  if (Array.isArray(rec.text_lines)) rec.text_lines.forEach(pushText);
-  if (typeof rec.text === 'string') pushText(rec.text);
-  if (texts.length) lines.push('Text in image: ' + texts.slice(0, 10).map((t) => '"' + t + '"').join(', '));
-  // Relations reference objects by numeric id — resolve to names.
-  const rels = Array.isArray(rec.relations) ? rec.relations.slice(0, 10) : [];
-  if (rels.length) {
-    lines.push('Relations: ' + rels.map((r) => {
-      if (typeof r === 'string') return r;
-      const sName = (r.subject != null && byId[r.subject]) ? (byId[r.subject].name || 'thing') : r.subject;
-      const oName = (r.object != null && byId[r.object]) ? (byId[r.object].name || 'thing') : r.object;
-      return [sName, r.predicate || r.relation, oName].filter((v) => v != null && v !== '').join(' ');
-    }).join('; '));
-  }
-  return lines.join('\n');
-}
-
-// Short spoken-style summary of the record for the chat bubble.
-function summarizeRecord(rec) {
-  const objs = Array.isArray(rec.objects) ? rec.objects : [];
-  const bits = objs.slice(0, 8).map((o) => {
-    const d = (o.description && typeof o.description === 'object') ? o.description : {};
-    const label = [d.color, o.name].filter((v) => typeof v === 'string' && v.trim()).join(' ');
-    return label || (o.name || 'thing');
-  });
-  const texts = [];
-  if (Array.isArray(rec.text)) rec.text.forEach((t) => {
-    if (t && typeof t.string === 'string' && t.string.trim()) texts.push(t.string.trim());
-  });
-  texts.slice(0, 3).forEach((t) => bits.push('text reading "' + t + '"'));
-  return bits.length
-    ? 'I see ' + bits.join(', ') + '.'
-    : 'I looked at the photo but could not describe it.';
-}
-
-async function describePhoto(file) {
-  await loadMirage();
-  showToast('Mirage is looking at the photo…');
-  const { rgb, width, height } = await imageToRGB(file);
-  const outCap = 262144; // 256 KB JSON buffer
-  const rgbPtr = mallocBytes(rgb);
-  const optPtr = mallocString('{}'); // defaults: full record (scene, objects, text, relations)
-  const langPtr = mallocString('en');
-  const outPtr = cactusModule._malloc(outCap);
-  if (!outPtr) throw new Error('out of memory in the vision engine');
-  try {
-    const rc = cactusModule._cactus_describe(rgbPtr, width, height, optPtr, langPtr, 0, outPtr, outCap);
-    if (rc < 0) throw new Error('cactus_describe failed: ' + cactusError());
-    return JSON.parse(readUtf8(outPtr));
-  } finally {
-    cactusModule._free(rgbPtr); cactusModule._free(optPtr);
-    cactusModule._free(langPtr); cactusModule._free(outPtr);
-  }
+  return await new Promise((resolve, reject) =>
+    canvas.toBlob((b) => b ? resolve(b) : reject(new Error('encode failed')), 'image/jpeg', 0.85));
 }
 
 function addPhotoMsg(file, caption) {
@@ -1025,26 +850,20 @@ function addPhotoMsg(file, caption) {
 }
 
 async function onPhotoPicked(file) {
-  if (!file || !file.type.startsWith('image/') || describing) return;
-  describing = true;
+  if (!file || !file.type.startsWith('image/') || attaching) return;
+  attaching = true;
   try {
-    const rec = await describePhoto(file);
-    const compact = compactMirageRecord(rec);
-    const summary = summarizeRecord(rec);
-    addPhotoMsg(file, '📷 Photo attached');
-    const { body } = addAssistantMsg(summary);
-    attachReplyActions(body, summary);
-    if (compact) {
-      history.push({ role: 'system', content: 'The user shared a photo. Mirage (vision model) produced this structured record of it — use ONLY this record to answer questions about the photo; if a detail is not in the record, say you cannot see it:\n' + compact });
-    }
-    showToast('Photo described. Ask anything about it.');
+    const blob = await downscaleToJpeg(file);
+    currentPhotoData = await blob.arrayBuffer();
+    addPhotoMsg(blob, '📷 Photo attached');
+    showToast('Photo attached. Ask anything about it.');
   } catch (e) {
-    console.error('Photo describe failed', e);
+    console.error('Photo attach failed', e);
     const { body } = addAssistantMsg('I could not look at that photo: ' + (e && e.message ? e.message : e));
     attachReplyActions(body, 'I could not look at that photo.');
     showToast('Vision failed: ' + (e && e.message ? e.message : e));
   } finally {
-    describing = false;
+    attaching = false;
   }
 }
 
@@ -1054,15 +873,13 @@ photoBtn.addEventListener('click', () => photoInput.click());
 photoInput.addEventListener('change', () => { onPhotoPicked(photoInput.files[0]); photoInput.value = ''; });
 
 /* ---- Generation (shared by send + regenerate) ---- */
-// FIX: the 0.3B model has a small context window. Sending the whole
-// ever-growing `history` (incl. every photo record) blows it up and makes
-// replies ramble. Only the last 2 photo records + last 6 turns go in.
+// Keep the context window bounded: only the last 6 turns go in, plus the
+// system prompt. The most recent photo (if any) is attached to the last
+// user message in runGeneration, not stored in history.
 function modelMessages() {
   const sys = history[0];
-  const rest = history.slice(1);
-  const photos = rest.filter((m) => m.role === 'system');
-  const turns = rest.filter((m) => m.role !== 'system').slice(-12);
-  return [sys, ...photos.slice(-2), ...turns];
+  const turns = history.slice(1).filter((m) => m.role !== 'system').slice(-12);
+  return [sys, ...turns];
 }
 
 async function runGeneration(userText) {
@@ -1080,15 +897,39 @@ async function runGeneration(userText) {
   let tokens = 0;
   let raw = '';
   try {
+    // Attach the most recent photo (if any) to the latest user message so
+    // the model sees it; follow-ups keep re-attaching it while its turn
+    // is still inside the context window.
+    const msgs = modelMessages();
+    if (currentPhotoData) {
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i].role === 'user') {
+          msgs[i] = {
+            role: 'user',
+            content: [
+              { type: 'image', data: currentPhotoData },
+              { type: 'text', text: typeof msgs[i].content === 'string' ? msgs[i].content : '' },
+            ],
+          };
+          break;
+        }
+      }
+    }
     const stream = await wllama.createChatCompletion({
-      messages: modelMessages(),
+      messages: msgs,
       max_tokens: 512,
       temperature: 0.7,
       stream: true,
+      // VisionPsy2 is a Qwen3.5 thinking model: without this, the whole
+      // answer lands in reasoning_content and content comes back empty.
+      chat_template_kwargs: { enable_thinking: false },
     });
+    let thinking = '';
     for await (const chunk of stream) {
       if (stopRequested) break; // breaking the iterator stops consuming; the engine may finish its current step in the background.
       const piece = chunk.choices[0]?.delta?.content ?? chunk.choices[0]?.text ?? '';
+      const think = chunk.choices[0]?.delta?.reasoning_content ?? '';
+      if (think) thinking += think;
       if (piece) {
         tokens++;
         raw += piece;
@@ -1096,6 +937,11 @@ async function runGeneration(userText) {
         textEl.appendChild(caret);
         scrollIfNearBottom();
       }
+    }
+    // Safety net: if thinking mode was somehow still on, the answer
+    // arrives as reasoning_content — keep it instead of a silent blank.
+    if (!raw && thinking) {
+      raw = thinking + '\n\n*(Shown from the model\u2019s thinking — non-thinking mode did not take effect.)*';
     }
     if (stopRequested && !raw) raw = 'Stopped.';
     if (stopRequested && raw && raw !== 'Stopped.') raw += '\n\n*(Stopped.)*';
@@ -1147,7 +993,7 @@ document.getElementById('chatForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (generating) { stopRequested = true; return; } // send button is Stop while generating
   if (!wllama) return;
-  if (describing) { showToast('Still looking at the photo — one moment…'); return; }
+  if (attaching) { showToast('Still preparing the photo — one moment…'); return; }
   const text = inputEl.value.trim();
   if (!text) return;
   inputEl.value = '';
