@@ -1,8 +1,8 @@
 // Service worker: app shell + JS/WASM cached for offline use; pages are
 // network-first so redeploys always reach the user. Model files from
 // Hugging Face are NOT touched here — the ML runtimes own their caches.
-const CACHE = 'offline-llm-v19';
-const SHELL = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png', './icon-maskable-512.png'];
+const CACHE = 'offline-llm-v20';
+const SHELL = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png', './icon-maskable-512.png', './vendor/nano-tts/nano-tts.js', './vendor/nano-tts/af_heart.bin'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

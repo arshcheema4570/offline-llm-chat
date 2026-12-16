@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#ffffff">
-<meta name="description" content="On-device LLM chat that runs on CPU (WASM) — no WebGPU, no server, works offline after the first model download.">
+<meta name="description" content="On-device LLM chat — LiteRT on WebGPU when the hardware has it, CPU (WASM) otherwise. No server, works offline after the first model download.">
 <title>Pocket Chat — Offline LLM</title>
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -32,7 +32,7 @@
 
   /* ---- Slim sticky header ---- */
   header {
-    flex: 0 0 auto; display: flex; align-items: center; gap: 10px;
+    flex: 0 0 auto; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
     padding: 10px 16px; border-bottom: 1px solid var(--line-soft);
     background: color-mix(in srgb, var(--bg) 88%, transparent);
     backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
@@ -70,6 +70,14 @@
   .icon-btn:active { transform: translateY(0) scale(.97); }
   .icon-btn.on { background: var(--gold); border-color: var(--gold); }
   .icon-btn:disabled { opacity: .5; cursor: default; transform: none; box-shadow: none; }
+
+  /* Engine override: Auto / LiteRT / WASM. Small pill select in the header;
+     persists in localStorage (llmchat.engine). */
+  .engine-select {
+    flex: 0 0 auto; height: 36px; padding: 0 8px; max-width: 92px;
+    border-radius: 999px; border: 1px solid var(--line); background: var(--paper);
+    color: var(--ink); font-size: 13px; font-weight: 600; font-family: inherit;
+  }
 
   /* Thin progress hairline under the header; only visible while loading. */
   #progressWrap { height: 2px; background: transparent; flex: 0 0 auto; display: none; }
@@ -212,11 +220,16 @@
     <div class="mark" aria-hidden="true">✦</div>
     <div class="brand-text">
       <strong>Pocket Chat</strong>
-      <span>MNN-Pocket 0.3B · on-device</span>
+      <span id="brandSub">MNN-Pocket 0.3B · on-device</span>
     </div>
   </div>
   <span class="pill loading" id="statusPill" role="status"><span class="dot"></span><span id="statusText">Checking saved model…</span></span>
-  <button id="voiceToggle" type="button" class="icon-btn" title="Read replies aloud (Phonon voice)">🔊 <span class="lbl">Voice</span></button>
+  <select id="engineSelect" class="engine-select" title="Chat engine — Auto: LiteRT on WebGPU hardware, WASM otherwise" aria-label="Chat engine">
+    <option value="auto">Auto</option>
+    <option value="litert">LiteRT</option>
+    <option value="wllama">WASM</option>
+  </select>
+  <button id="voiceToggle" type="button" class="icon-btn" title="Read replies aloud (nano-edge-tts voice)">🔊 <span class="lbl">Voice</span></button>
   <button id="newChatBtn" type="button" class="icon-btn" title="Start a new chat">＋ <span class="lbl">New</span></button>
 </header>
 <div id="progressWrap"><div id="progressBar"></div></div>
@@ -231,7 +244,7 @@
     <div id="emptyState">
       <div class="mark" aria-hidden="true">✦</div>
       <h1>How can I help?</h1>
-      <p>Runs entirely on your device — no server, no WebGPU. After the first download it works offline.</p>
+      <p>Runs entirely on your device — no server. Uses WebGPU (LiteRT) when your hardware has it, CPU/WASM otherwise. After the first download it works offline.</p>
       <div class="chips">
         <button type="button" class="chip" data-prompt="Explain photosynthesis in two short lines.">Explain photosynthesis</button>
         <button type="button" class="chip" data-prompt="Write a haiku about rain in Punjab.">A haiku about rain</button>
@@ -249,11 +262,13 @@
       <textarea id="input" rows="1" placeholder="Ask anything…" autocomplete="off" disabled aria-label="Message"></textarea>
       <button id="sendBtn" type="submit" disabled aria-label="Send">↑</button>
     </form>
-    <p class="caption">MNN-Pocket 0.3B · Mirage vision · CPU/WASM only · Voice: Phonon 31M</p>
+    <p class="caption" id="engineCaption">MNN-Pocket 0.3B · Mirage vision · CPU/WASM only · <span id="voiceCaption">Voice: nano-edge-tts</span></p>
   </div>
 </div>
 <div id="toast" role="status"></div>
 
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.min.js"></script>
+<script src="./vendor/nano-tts/nano-tts.js"></script>
 <script>
 // Surface module-load failures (e.g. a dead CDN import) in the status pill
 // instead of leaving the page silently stuck.
@@ -269,6 +284,13 @@ window.addEventListener('error', (e) => {
     }
   }
 }, true);
+</script>
+<script type="importmap">
+{
+  "imports": {
+    "@litertjs/wasm-utils": "./vendor/litert-lm/wasm-utils/index.js"
+  }
+}
 </script>
 <script type="module">
 import { Wllama } from 'https://cdn.jsdelivr.net/npm/@wllama/wllama@3.8.1/esm/index.js';
@@ -301,6 +323,230 @@ let loading = false;
 let generating = false;
 let stopRequested = false;
 const history = [{ role: 'system', content: 'You are a helpful assistant. Keep answers concise.' }];
+
+/* ---- Engine selection: LiteRT (Google) on WebGPU hardware, wllama
+   (CPU/WASM) everywhere else ----
+   Auto mode probes for a usable WebGPU adapter at startup. If one exists,
+   the LiteRT path loads Qwen3 0.6B (.litertlm, 586 MB, one-time download,
+   cached by the runtime in the Cache API); any LiteRT failure falls back
+   to the wllama MNN-Pocket path and notes it in the status line. If no
+   adapter exists, wllama loads straight away — CPU-only hardware is NEVER
+   routed through LiteRT's wasm backend (MNN is smaller and faster there).
+   The override (Auto / LiteRT / WASM) persists in localStorage; ?engine=
+   in the URL wins for that load (handy for testing the fallback).
+   LiteRT's JS API is text-only, so photo questions always use wllama (see
+   runGeneration); the LiteRT conversation is rebuilt from history whenever
+   a wllama-routed turn happened in between. */
+const LITERT_WASM_DIR = './vendor/litert-lm/wasm/';
+const LITERT_MODEL = 'hf://litert-community/Qwen3-0.6B/Qwen3-0.6B.litertlm';
+const ENGINE_KEY = 'llmchat.engine'; // 'auto' | 'litert' | 'wllama'
+
+let activeEngine = null; // 'litert' | 'wllama' — null until an engine is ready
+let litertEngine = null, litertConversation = null, litertLoading = null;
+let litertConversationStale = false; // a wllama-routed turn happened since the LiteRT conversation was built
+let litertFailedNote = '';
+
+let engineOverride = 'auto';
+try { engineOverride = localStorage.getItem(ENGINE_KEY) || 'auto'; } catch (e) {}
+const engineParam = new URLSearchParams(location.search).get('engine');
+if (engineParam === 'auto' || engineParam === 'litert' || engineParam === 'wllama') engineOverride = engineParam;
+if (!['auto', 'litert', 'wllama'].includes(engineOverride)) engineOverride = 'auto';
+
+const brandSub = document.getElementById('brandSub');
+let nanoReady = false, nanoFailed = false, nanoLoading = null;
+const engineCaption = document.getElementById('engineCaption');
+const engineSelect = document.getElementById('engineSelect');
+
+function shortErr(e) { return (e && e.message ? e.message : String(e)).slice(0, 200); }
+
+function renderEngineUI() {
+  if (engineSelect) engineSelect.value = engineOverride;
+  if (activeEngine === 'litert') {
+    if (brandSub) brandSub.textContent = 'LiteRT · Qwen3 0.6B · WebGPU';
+    if (engineCaption) engineCaption.innerHTML = 'LiteRT · Qwen3 0.6B · WebGPU · Mirage vision · <span id="voiceCaption">' + voiceLabel() + '</span>';
+  } else if (activeEngine === 'wllama') {
+    if (brandSub) brandSub.textContent = 'MNN-Pocket 0.3B · on-device';
+    if (engineCaption) engineCaption.innerHTML = 'MNN-Pocket 0.3B · Mirage vision · CPU/WASM only · <span id="voiceCaption">' + voiceLabel() + '</span>';
+  }
+}
+
+// Probe for a *usable* adapter, not just the API: on machines like the
+// Flex, navigator.gpu exists but requestAdapter() returns null.
+async function hasWebGpuAdapter() {
+  try {
+    if (!navigator.gpu) return false;
+    const adapter = await navigator.gpu.requestAdapter();
+    return !!adapter;
+  } catch (e) {
+    return false;
+  }
+}
+
+// Preface messages for a (re)created LiteRT conversation: the same window
+// the wllama path sends (last 2 photo records + last 6 turns), minus a
+// trailing user turn — that turn is sent separately via
+// sendMessageStreaming, and putting it in the preface too would show the
+// model the same question twice.
+function litertMessages() {
+  const msgs = modelMessages();
+  if (msgs.length && msgs[msgs.length - 1].role === 'user') msgs.pop();
+  return msgs.map((m) => ({ role: m.role, content: m.content }));
+}
+
+async function createLiteRTConversation() {
+  if (litertConversation) {
+    try { await litertConversation.delete(); } catch (e) {}
+    litertConversation = null;
+  }
+  const preface = { messages: litertMessages() };
+  try {
+    litertConversation = await litertEngine.createConversation({
+      preface,
+      prefillPrefaceOnInit: true,
+      sessionConfig: { samplerParams: { temperature: 0.7 }, maxOutputTokens: 512 },
+    });
+  } catch (e) {
+    // A preface the runtime rejects (e.g. a role it does not expect) must
+    // not kill the whole LiteRT path — retry with no preface (no history).
+    console.warn('LiteRT preface rejected, retrying with an empty conversation', e);
+    litertConversation = await litertEngine.createConversation();
+  }
+}
+
+async function ensureFreshLiteRTConversation() {
+  if (!litertEngine) throw new Error('LiteRT engine is not loaded');
+  if (litertConversation && !litertConversationStale) return;
+  await createLiteRTConversation();
+  litertConversationStale = false;
+}
+
+function litertMessageText(msg) {
+  if (!msg) return '';
+  const c = msg.content;
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) return c.filter((p) => p && p.type === 'text').map((p) => p.text || '').join('');
+  return '';
+}
+
+// Returns true when LiteRT is up, false when it failed (caller falls back).
+// Never throws: every failure is caught here and recorded for the status line.
+async function loadLiteRT() {
+  if (litertEngine) return true;
+  if (litertLoading) return litertLoading;
+  litertLoading = (async () => {
+    setStatus('Loading LiteRT engine…', 'loading');
+    // Dynamic import: the wllama-only path never downloads the LiteRT JS.
+    // The import map at the top of the page resolves the bare specifier
+    // '@litertjs/wasm-utils' to the vendored copy.
+    const { loadLiteRtLm, unloadLiteRtLm, Engine, Backend } = await import('./vendor/litert-lm/dist/index.js');
+    // Point the runtime at the vendored WASM dir. Without this call
+    // Engine.create() would fetch the runtime from the jsDelivr CDN.
+    await loadLiteRtLm(LITERT_WASM_DIR);
+    // No progress callback exists in the LiteRT JS API, so the 586 MB
+    // download shows as status text only (no percentage).
+    setStatus('Downloading Qwen3 0.6B (586 MB, one-time)…', 'loading');
+    litertEngine = await Engine.create({ model: LITERT_MODEL, backend: Backend.GPU });
+    await createLiteRTConversation();
+    activeEngine = 'litert';
+    litertConversationStale = false;
+    setStatus('Ready · LiteRT Qwen3 0.6B · WebGPU', 'ready');
+    renderEngineUI();
+    inputEl.disabled = false;
+    sendBtn.disabled = false;
+    inputEl.focus();
+    return true;
+  })().catch(async (e) => {
+    if (litertEngine) { try { await litertEngine.delete(); } catch (_) {} }
+    // If the WASM module loaded but the engine/model failed, unload it:
+    // loadLiteRtLm() throws when a global instance is still present, so a
+    // later retry could never start clean without this.
+    try { unloadLiteRtLm(); } catch (_) {}
+    litertLoading = null;
+    litertEngine = null;
+    litertConversation = null;
+    litertFailedNote = 'LiteRT failed (' + shortErr(e) + ')';
+    console.error('LiteRT load failed, falling back to the WASM engine', e);
+    return false;
+  });
+  return litertLoading;
+}
+
+async function bootEngine() {
+  // 'litert' override: try LiteRT even without a detected adapter (its own
+  // load fails cleanly and falls back). 'auto': only try when an adapter
+  // exists. 'wllama': never try LiteRT.
+  if (engineOverride !== 'wllama') {
+    let tryLitert = engineOverride === 'litert';
+    if (engineOverride === 'auto') {
+      try { tryLitert = await hasWebGpuAdapter(); } catch (e) { tryLitert = false; }
+    }
+    if (tryLitert && await loadLiteRT()) return;
+    if (litertFailedNote) showToast('LiteRT unavailable — using the WASM engine.');
+  }
+  const cached = await isModelCached().catch(() => false);
+  await loadModel({ auto: cached });
+}
+
+async function switchEngine(choice) {
+  if (generating) { showToast('Wait for the reply to finish, or stop it first.'); renderEngineUI(); return; }
+  if (choice === engineOverride && activeEngine) { renderEngineUI(); return; }
+  engineOverride = choice;
+  try { localStorage.setItem(ENGINE_KEY, choice); } catch (e) {}
+  inputEl.disabled = true;
+  sendBtn.disabled = true;
+  setStatus('Switching engine…', 'loading');
+  if (choice === 'wllama') {
+    if (!wllama) await loadModel({});
+    else { activeEngine = 'wllama'; setStatus('Ready · MNN-Pocket 0.3B · CPU/WASM', 'ready'); }
+  } else {
+    let tryLitert = choice === 'litert';
+    if (choice === 'auto') {
+      try { tryLitert = await hasWebGpuAdapter(); } catch (e) { tryLitert = false; }
+    }
+    if (tryLitert && await loadLiteRT()) {
+      // The LiteRT conversation predates any wllama-routed turns — rebuild
+      // it from history before the next LiteRT generation.
+      litertConversationStale = true;
+    } else {
+      if (litertFailedNote) showToast('LiteRT unavailable — using the WASM engine.');
+      if (!wllama) await loadModel({});
+      else { activeEngine = 'wllama'; setStatus('Ready · MNN-Pocket 0.3B · CPU/WASM', 'ready'); }
+    }
+  }
+  renderEngineUI();
+  // Keep the composer disabled until an engine is actually ready — e.g.
+  // if a load is still in flight elsewhere, its completion enables input.
+  inputEl.disabled = !activeEngine;
+  sendBtn.disabled = !activeEngine;
+  inputEl.focus();
+}
+
+if (engineSelect) {
+  engineSelect.value = engineOverride;
+  engineSelect.addEventListener('change', () => { switchEngine(engineSelect.value); });
+}
+
+// Best-effort wipe of the LiteRT model's Cache API entries (the runtime
+// caches the .litertlm under its download URL). Returns how many entries
+// were removed. The vendored runtime files live in the service-worker
+// cache, not here, so they are untouched.
+async function clearLiteRTCache() {
+  if (!('caches' in window)) return 0;
+  let removed = 0;
+  try {
+    for (const name of await caches.keys()) {
+      const cache = await caches.open(name);
+      for (const req of await cache.keys()) {
+        if (req.url.includes('Qwen3-0.6B') || req.url.includes('litertlm-model-cache.invalid')) {
+          if (await cache.delete(req)) removed++;
+        }
+      }
+    }
+  } catch (e) {
+    console.warn('clearLiteRTCache failed', e);
+  }
+  return removed;
+}
 
 /* ---- Status pill + toast (separate: voice/photo notices must never
    overwrite the model status) ---- */
@@ -431,51 +677,47 @@ function restoreChat() {
 }
 restoreChat();
 
-/* ---- Read aloud: Phonon 31M natural voice (vendored runtime) ---- */
-// Same engine as Mind Gym: PhononTTS.load downloads the voice once and
-// caches it in the Cache API ('phonon-tts-v1', origin-scoped, so the copy
-// Mind Gym already downloaded on this origin is reused — no re-download).
-// The runtime is vendored (./vendor/phonon-tts/) instead of a CDN import:
-// phonon-tts resolves its worker + wasm relative to its own files, and
-// same-origin keeps that resolution trivial. If Phonon fails to load, the
-// button falls back to the device voice so it always does something.
-// FIX (Nov 14 redesign): loadPhonon used to call setStatus(), overwriting
-// the model status ("Model ready") with voice chatter. It now only toasts.
-let tts = null, phononVoice = null, phononFailed = false;
-let phononAudio = null, phononGain = null;
-let activeSources = [], lastEnd = 0;
+/* ---- Read aloud: nano-edge-tts voice (af_heart, ONNX/WASM) ---- */
+// nano-edge-tts synthesizes arbitrary text live in the browser: the full
+// text front end (tokenizer, tagger, lexicon, guesser) plus three ONNX
+// graphs, all cached after first load (vendor/nano-tts/nano-tts.js).
+// If nano fails to load, read-aloud falls back to the device voice — and
+// says so: the caption and toast name the active engine, never silent.
 const ttsRate = 1;
-let speakingRun = null; // { cancelled, abort, btn }
+let speakingRun = null; // { cancelled, btn }
 let speakSeq = 0; // bumped by stopSpeaking; a pending voice load checks it
 
-function ensurePhononAudio() {
-  if (!phononAudio) {
-    phononAudio = new (window.AudioContext || window.webkitAudioContext)();
-    phononGain = phononAudio.createGain(); phononGain.gain.value = 1;
-    phononGain.connect(phononAudio.destination);
-  }
-  if (phononAudio.state === 'suspended') phononAudio.resume();
+function voiceLabel() {
+  if (nanoReady) return 'Voice: nano-edge-tts';
+  if (nanoFailed) return 'Voice: device voice (fallback)';
+  return 'Voice: nano-edge-tts';
+}
+function refreshVoiceCaption() {
+  const el = document.getElementById('voiceCaption');
+  if (el) el.textContent = voiceLabel();
 }
 
-async function loadPhonon() {
-  if (tts || phononFailed) return tts;
-  ensurePhononAudio();
-  showToast('Preparing natural voice…');
-  try {
-    const { PhononTTS } = await import('./vendor/phonon-tts/index.js');
-    tts = await PhononTTS.load({ lang: 'en', device: 'auto', quant: 'q8',
-      onProgress: ({ loaded, total, cached }) => {
-        if (!cached && total) showToast(`Preparing natural voice… ${Math.round((loaded / total) * 100)}%`);
-      } });
-    phononVoice = tts.voices[0];
-    showToast('Natural voice ready · offline from now on');
-    return tts;
-  } catch (e) {
-    console.error('Phonon load failed, falling back to device voice', e);
-    phononFailed = true;
-    showToast('Natural voice unavailable — using the device voice.');
-    return null;
-  }
+async function loadVoice() {
+  if (nanoReady) return true;
+  if (nanoFailed) return false;
+  if (nanoLoading) return nanoLoading;
+  showToast('Preparing nano-edge-tts voice…');
+  nanoLoading = NanoTTS.load({
+    styleUrl: './vendor/nano-tts/af_heart.bin',
+    onProgress: (frac, label) => showToast('Preparing nano-edge-tts voice… ' + Math.round(frac * 100) + '%'),
+  }).then(() => {
+    nanoReady = true;
+    refreshVoiceCaption();
+    showToast('nano-edge-tts voice ready · offline from now on');
+    return true;
+  }).catch((e) => {
+    console.error('nano-edge-tts load failed, falling back to device voice', e);
+    nanoFailed = true;
+    refreshVoiceCaption();
+    showToast('nano-edge-tts unavailable — using the device voice (fallback).');
+    return false;
+  });
+  return nanoLoading;
 }
 
 function speakDevice(text) {
@@ -491,40 +733,11 @@ function speakDevice(text) {
   });
 }
 
-async function speakPhonon(text, run) {
-  ensurePhononAudio();
-  lastEnd = 0; // FIX: was a stale global across runs — old cursor could start playback in the past / overlap the previous reply.
-  const parts = text.match(/[^.!?]+[.!?]+["']?|\S[^.!?]*$/g)?.map((s) => s.trim()).filter(Boolean) || [text];
-  try {
-    for (const part of parts) {
-      if (run.cancelled) break;
-      const stream = tts.stream(part, { voice: phononVoice, signal: run.abort.signal });
-      let cursor = Math.max(phononAudio.currentTime, lastEnd);
-      for await (const pcm of stream) {
-        if (run.cancelled) break;
-        const buf = phononAudio.createBuffer(1, pcm.length, tts.sampleRate);
-        buf.getChannelData(0).set(pcm);
-        const src = phononAudio.createBufferSource();
-        src.buffer = buf; src.playbackRate.value = ttsRate; src.connect(phononGain);
-        activeSources.push(src);
-        src.onended = () => { const i = activeSources.indexOf(src); if (i >= 0) activeSources.splice(i, 1); };
-        cursor = Math.max(cursor, phononAudio.currentTime);
-        src.start(cursor); cursor += buf.duration / ttsRate;
-      }
-      await stream.done.catch(() => {});
-      lastEnd = cursor;
-      const waitMs = Math.max(0, (cursor - phononAudio.currentTime) * 1000);
-      await new Promise((r) => setTimeout(r, waitMs + 250));
-      if (run.cancelled) break;
-    }
-  } catch (e) { if (!run.cancelled) console.error(e); }
-}
-
 function stopSpeaking() {
   speakSeq++;
-  if (speakingRun) { speakingRun.cancelled = true; speakingRun.abort.abort(); }
+  if (speakingRun) speakingRun.cancelled = true;
+  try { NanoTTS.stop(); } catch (e) {}
   try { speechSynthesis.cancel(); } catch (e) {}
-  activeSources.splice(0).forEach((s) => { try { s.stop(); } catch (e) {} });
   // FIX: voiceToggle used to share the .ghost-btn/.speak-btn class, so this
   // reset could rewrite the header toggle's label. Reply buttons are now
   // .ghost-btn only; the toggle is .icon-btn and is never touched here.
@@ -539,14 +752,16 @@ async function speakReply(text, btn) {
   stopSpeaking(); // stop any other reply's speech first
   const seq = speakSeq;
   btn.disabled = true; btn.textContent = 'Loading voice…';
-  const engine = await loadPhonon();
+  const ok = await loadVoice();
   if (seq !== speakSeq) { btn.disabled = false; btn.textContent = '🔊 Read aloud'; return; } // superseded
-  const run = { cancelled: false, abort: new AbortController(), btn };
+  const run = { cancelled: false, btn };
   speakingRun = run;
   btn.disabled = false; btn.classList.add('speaking'); btn.textContent = '■ Stop';
   try {
-    if (engine && tts) await speakPhonon(text, run);
+    if (ok) await NanoTTS.speak(text, { speed: ttsRate });
     else await speakDevice(text);
+  } catch (e) {
+    if (!run.cancelled) { console.error(e); await speakDevice(text); }
   } finally {
     if (speakingRun === run) {
       btn.classList.remove('speaking'); btn.textContent = '🔊 Read aloud';
@@ -569,13 +784,13 @@ voiceToggle.addEventListener('click', () => {
   voiceAuto = !voiceAuto;
   try { localStorage.setItem('llmchat.voiceAuto', voiceAuto ? 'on' : 'off'); } catch (e) {}
   renderVoiceToggle();
-  if (voiceAuto) loadPhonon(); // preload so the next reply reads instantly
+  if (voiceAuto) loadVoice(); // preload so the next reply reads instantly
   else stopSpeaking();
 });
 // Unlock audio on the first user gesture so auto-read can play later:
 // browsers keep an AudioContext suspended until a gesture resumes it.
 const unlockAudio = () => {
-  if (voiceAuto) { ensurePhononAudio(); loadPhonon(); }
+  if (voiceAuto) { NanoTTS._ctx(); loadVoice(); }
   window.removeEventListener('pointerdown', unlockAudio);
   window.removeEventListener('keydown', unlockAudio);
 };
@@ -587,6 +802,7 @@ document.getElementById('newChatBtn').addEventListener('click', () => {
   if (generating) { showToast('Wait for the reply to finish, or stop it first.'); return; }
   stopSpeaking();
   stopRequested = false;
+  if (activeEngine === 'litert') litertConversationStale = true; // next LiteRT generation rebuilds the conversation from the fresh history
   chatCol.querySelectorAll('.row').forEach((r) => r.remove());
   history.length = 0;
   history.push({ role: 'system', content: 'You are a helpful assistant. Keep answers concise.' });
@@ -602,7 +818,7 @@ document.querySelectorAll('.chip').forEach((chip) => {
     inputEl.value = chip.dataset.prompt;
     autoGrow();
     inputEl.focus();
-    if (!wllama) showToast('Model still loading — your prompt is ready to send.');
+    if (!activeEngine) showToast('Model still loading — your prompt is ready to send.');
   });
 });
 
@@ -694,7 +910,9 @@ async function loadModel(opts = {}) {
       },
     });
     progressWrap.style.display = 'none';
-    setStatus('Ready · works offline', 'ready');
+    activeEngine = 'wllama';
+    setStatus('Ready · MNN-Pocket 0.3B · CPU/WASM', 'ready');
+    renderEngineUI();
     inputEl.disabled = false;
     sendBtn.disabled = false;
     inputEl.focus();
@@ -733,7 +951,7 @@ async function loadModel(opts = {}) {
   }
 }
 
-retryBtn.addEventListener('click', () => loadModel());
+retryBtn.addEventListener('click', () => bootEngine());
 clearBtn.addEventListener('click', async () => {
   if (loading) return;
   retryBtn.disabled = true;
@@ -741,21 +959,18 @@ clearBtn.addEventListener('click', async () => {
   setStatus('Clearing cached model…', 'loading');
   try {
     const result = await clearModelCache();
-    showToast(result);
+    const litertCleared = await clearLiteRTCache();
+    showToast(result + (litertCleared ? ` LiteRT model cache: ${litertCleared} entr${litertCleared === 1 ? 'y' : 'ies'} cleared.` : ''));
   } catch (e) {
     showToast('Could not clear the cache: ' + (e && e.message ? e.message : e));
   }
   retryBtn.disabled = false;
   clearBtn.disabled = false;
-  loadModel();
+  bootEngine();
 });
 
-// Fully automatic on startup: if the model is cached, load it; if not,
-// download it right away — no tap anywhere. The ~0.19 GB download starts
-// on its own the first time the app opens. Both OPFS entries = a completed
-// download; a partial download leaves the file without its metadata entry,
-// so it re-downloads automatically too. If a download fails, the Retry
-// buttons appear.
+// Both OPFS entries = a completed download; a partial download leaves
+// the file without its metadata entry, so it re-downloads automatically.
 async function isModelCached() {
   if (!navigator.storage || !navigator.storage.getDirectory) return false;
   try {
@@ -769,10 +984,13 @@ async function isModelCached() {
     return false;
   }
 }
-setStatus('Checking saved model…', 'loading');
-isModelCached().then((cached) => {
-  loadModel({ auto: cached });
-}).catch(() => { loadModel(); });
+
+// Fully automatic on startup: bootEngine() picks the engine for this
+// hardware (LiteRT on WebGPU, wllama otherwise) and loads it — if the
+// model is cached, it loads from cache; if not, it downloads right away.
+// No tap anywhere. See bootEngine() above for the selection rules.
+setStatus('Checking hardware…', 'loading');
+bootEngine();
 
 /* ---- Vision: Mirage 51M (Cactus engine, WASM) ---- */
 // Mirage is NOT a GGUF model, so it cannot run in wllama. It runs on the
@@ -1037,7 +1255,9 @@ async function onPhotoPicked(file) {
     if (compact) {
       history.push({ role: 'system', content: 'The user shared a photo. Mirage (vision model) produced this structured record of it — use ONLY this record to answer questions about the photo; if a detail is not in the record, say you cannot see it:\n' + compact });
     }
-    showToast('Photo described. Ask anything about it.');
+    showToast(activeEngine === 'litert'
+      ? 'Photo described — questions about it use the WASM engine.'
+      : 'Photo described. Ask anything about it.');
   } catch (e) {
     console.error('Photo describe failed', e);
     const { body } = addAssistantMsg('I could not look at that photo: ' + (e && e.message ? e.message : e));
@@ -1079,22 +1299,54 @@ async function runGeneration(userText) {
   const t0 = performance.now();
   let tokens = 0;
   let raw = '';
+  let engineLabel = 'CPU/WASM';
+  let routedToWllamaForPhoto = false;
   try {
-    const stream = await wllama.createChatCompletion({
-      messages: modelMessages(),
-      max_tokens: 512,
-      temperature: 0.7,
-      stream: true,
-    });
-    for await (const chunk of stream) {
-      if (stopRequested) break; // breaking the iterator stops consuming; the engine may finish its current step in the background.
-      const piece = chunk.choices[0]?.delta?.content ?? chunk.choices[0]?.text ?? '';
-      if (piece) {
-        tokens++;
-        raw += piece;
-        textEl.innerHTML = renderMarkdown(raw);
-        textEl.appendChild(caret);
-        scrollIfNearBottom();
+    // LiteRT's JS API is text-only: it cannot take the Mirage photo record
+    // (a system message in history). Whenever the current context window
+    // holds a photo record, that generation goes through wllama instead —
+    // loading it lazily if LiteRT is the active engine — and the LiteRT
+    // conversation is marked stale so it is rebuilt from history next time.
+    const photoInContext = modelMessages().slice(1).some((m) => m.role === 'system');
+    const useWllama = activeEngine === 'wllama' || photoInContext;
+    if (useWllama) {
+      routedToWllamaForPhoto = activeEngine === 'litert' && photoInContext;
+      if (!wllama) {
+        await loadModel({});
+        if (!wllama) throw new Error('WASM engine failed to load');
+      }
+      if (activeEngine === 'litert') litertConversationStale = true;
+      const stream = await wllama.createChatCompletion({
+        messages: modelMessages(),
+        max_tokens: 512,
+        temperature: 0.7,
+        stream: true,
+      });
+      for await (const chunk of stream) {
+        if (stopRequested) break; // breaking the iterator stops consuming; the engine may finish its current step in the background.
+        const piece = chunk.choices[0]?.delta?.content ?? chunk.choices[0]?.text ?? '';
+        if (piece) {
+          tokens++;
+          raw += piece;
+          textEl.innerHTML = renderMarkdown(raw);
+          textEl.appendChild(caret);
+          scrollIfNearBottom();
+        }
+      }
+    } else {
+      engineLabel = 'LiteRT · WebGPU';
+      await ensureFreshLiteRTConversation();
+      const stream = litertConversation.sendMessageStreaming(userText);
+      for await (const msg of stream) {
+        if (stopRequested) { try { litertConversation.cancel(); } catch (e) {} break; }
+        const piece = litertMessageText(msg);
+        if (piece) {
+          tokens++;
+          raw += piece;
+          textEl.innerHTML = renderMarkdown(raw);
+          textEl.appendChild(caret);
+          scrollIfNearBottom();
+        }
       }
     }
     if (stopRequested && !raw) raw = 'Stopped.';
@@ -1110,9 +1362,10 @@ async function runGeneration(userText) {
   saveChat();
   const secs = (performance.now() - t0) / 1000;
   const { meta, speakBtn } = attachReplyActions(body, raw);
+  const photoNote = routedToWllamaForPhoto ? ' · photo answered by the WASM engine' : '';
   meta.textContent = stopRequested
-    ? `${tokens} tokens · stopped`
-    : `${tokens} tokens in ${secs.toFixed(1)}s${secs > 0 ? ` (${(tokens / secs).toFixed(1)} tok/s, CPU/WASM)` : ' (CPU/WASM)'}`;
+    ? `${tokens} tokens · stopped${photoNote}`
+    : `${tokens} tokens in ${secs.toFixed(1)}s${secs > 0 ? ` (${(tokens / secs).toFixed(1)} tok/s, ${engineLabel})` : ` (${engineLabel})`}${photoNote}`;
   if (voiceAuto && !stopRequested) speakReply(raw, speakBtn); // Voice on: read every reply aloud
   generating = false;
   stopRequested = false;
@@ -1126,7 +1379,7 @@ async function runGeneration(userText) {
 }
 
 async function regenerateLast() {
-  if (!wllama || generating) return;
+  if (!activeEngine || generating) return;
   // Find the last user turn, drop the last assistant reply (DOM + history + saved).
   let lastUserIdx = -1;
   for (let i = history.length - 1; i >= 0; i--) {
@@ -1137,6 +1390,7 @@ async function regenerateLast() {
   const rows = chatCol.querySelectorAll('.row.assistant');
   if (rows.length) rows[rows.length - 1].remove();
   history.length = lastUserIdx + 1; // drop the assistant reply after that user turn
+  if (activeEngine === 'litert') litertConversationStale = true; // rebuild from the truncated history before re-answering
   const savedIdx = savedMsgs.map((m) => m.role).lastIndexOf('assistant');
   if (savedIdx >= 0) savedMsgs.splice(savedIdx, 1);
   saveChat();
@@ -1146,7 +1400,7 @@ async function regenerateLast() {
 document.getElementById('chatForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (generating) { stopRequested = true; return; } // send button is Stop while generating
-  if (!wllama) return;
+  if (!activeEngine) return;
   if (describing) { showToast('Still looking at the photo — one moment…'); return; }
   const text = inputEl.value.trim();
   if (!text) return;
